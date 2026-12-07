@@ -99,15 +99,39 @@ function wmResize() {
   const tile = Math.max(260, Math.min(420, w * 0.62)); // 手機一行約一個、電腦較密
   wm.mesh.material.map.repeat.set(w / tile, h / (tile / 2));
 }
-// 每一幀都用這個畫：模型 → 浮水印
+// 每一幀都用這個畫：模型（場景有剖面時切掉一側，v0.10.7）→ 浮水印（不切）
 function draw() {
+  renderer.clippingPlanes = section ? sectionList : NO_CLIP;
   renderer.render(scene, camera);
+  renderer.clippingPlanes = NO_CLIP;
   if (wm.on && wm.mesh) {
     renderer.autoClear = false;
     renderer.render(wm.scene, wm.cam);
     renderer.autoClear = true;
   }
 }
+
+// ---------- 剖面（v0.10.7）----------
+// 匯出程式記下每個場景啟用中的剖面（模型最外層）：plane＝[a, b, c, d]，SketchUp 座標（英寸、Z 朝上），a·x+b·y+c·z+d ≥ 0 那側留著。
+// 用根節點（SketchUp → 公尺、Y 朝上）的矩陣換成世界座標，整個模型一起切（three.js 的 clippingPlanes 也是留正的那一側）。
+// 點選／旋轉中心／量測：被切掉那一側的面不算（raycast 不管 clipping）。切口沒有補面（SketchUp 的剖面填色），牆看起來是空心的。
+const NO_CLIP = [];
+let section = null;
+const sectionList = [];
+function setSection(sec) {
+  section = null;
+  sectionList.length = 0;
+  const p = sec && Array.isArray(sec.plane) && sec.plane.length === 4 && sec.plane.every(Number.isFinite) ? sec.plane : null;
+  const root = p && model ? model.getObjectByName('SketchUp') || model : null;
+  if (p && root) {
+    root.updateMatrixWorld(true);
+    section = new THREE.Plane(new THREE.Vector3(p[0], p[1], p[2]), p[3]).applyMatrix4(root.matrixWorld);
+    sectionList.push(section);
+  }
+  dirty = true;
+}
+// 這個點在剖面留下來的那一側（沒有剖面＝都算）
+function kept(pt) { return !section || section.distanceToPoint(pt) >= -1e-4; }
 
 // ---------- 畫面大小 ----------
 function resize() {
@@ -207,6 +231,7 @@ function setModel(root, extras) {
   }
   model = root;
   data = extras || { title: '', scenes: [], current: null, stats: {} };
+  setSection(null); // v0.10.7：換模型先不切（之後選的場景有剖面才切）
   taggedNodes = [];
   lineObjects = [];
   meshObjects = [];
@@ -325,6 +350,7 @@ function goScene(i, animate) {
   const btn = document.querySelectorAll('#scenes .scene')[i];
   if (btn && btn.scrollIntoView) btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   applyVisibility(s);
+  setSection(s.section || null); // 沒有記錄剖面的舊檔＝不切
   if (s.camera) setCamera(s.camera, animate);
   else if (!anim && i === 0) fitAll();
 }
@@ -349,6 +375,7 @@ function applyVisibility(s) {
 // 邊線也照同樣的規則合併。只有在某個場景會被隱藏的標記／物件才需要分開（switches）。
 // 另外依位置分區合併，畫面外的區塊照樣會被略過（不分區的話軟體繪圖反而變慢，見回報）。
 const MERGE_MAX_VERTS = 500000;
+const EMPTY_GEO = new THREE.BufferGeometry(); // 合併後留在原位（因為有子物件）的節點用：不畫
 let merged = []; // { obj, switches: [節點], isLine }
 let plainLines = []; // 沒合併的邊線（開關邊線時直接切換）
 function mergeStatic() {
@@ -372,16 +399,34 @@ function mergeStatic() {
     total += o.geometry.attributes.position.count;
   });
   const keepRepeated = total > (Number(params.get('mergelimit')) || (mem.DEVICE === 'phone' ? 1000000 : 4000000));
+  // v0.10.7：重複的元件裡，展開後很小的（例如重複 4～10 次的小零件）還是合併比較好（每種各一次 draw call 太多）：
+  // 從展開後最小的開始挑，直到多出來的頂點用完預算（手機 150 萬、其他 300 萬），其他的用 InstancedMesh
+  const smallRepeated = new Set();
+  if (keepRepeated) {
+    const cand = [...uses].filter(([g, n]) => n >= 4 && g.attributes.position).map(([g, n]) => [g, g.attributes.position.count * n]).sort((a, b) => a[1] - b[1]);
+    let budget = Number(params.get('mergebudget')) || (mem.DEVICE === 'phone' ? 1500000 : 3000000);
+    for (const [g, v] of cand) { if (v > budget) break; budget -= v; smallRepeated.add(g); }
+  }
   const keptLines = [];
   const keptMeshes = [];
   const groups = new Map();
+  const inst = new Map(); // v0.10.7：重複很多次的元件（keepRepeated）改用 InstancedMesh：一種一次 draw call、幾何不複製
   const old = [];
   const cellSize = Math.max(bounds.radius / (Number(new URLSearchParams(location.search).get('cells')) || 6), 2);
   model.traverse((o) => {
     if (!(o.isMesh || o.isLineSegments)) return;
-    if (keepRepeated && uses.get(o.geometry) >= 4) { if (o.isLineSegments) keptLines.push(o); else keptMeshes.push(o); return; }
     const sw = [];
     for (let p = o; p && p !== model; p = p.parent) if (switchable.has(p)) sw.push(p);
+    // 邊線展開也不大（212k 段約 5 MB），一律合併；面才用 InstancedMesh
+    if (keepRepeated && uses.get(o.geometry) >= 4 && o.isMesh && !smallRepeated.has(o.geometry)) {
+      if (o.isInstancedMesh || params.get('instance') === '0') { keptMeshes.push(o); return; }
+      const ikey = `${o.geometry.uuid}|${o.material.uuid}|${sw.map((x) => x.id).join(',')}`;
+      let ig = inst.get(ikey);
+      if (!ig) inst.set(ikey, (ig = { geo: o.geometry, mat: o.material, switches: sw, mats: [] }));
+      ig.mats.push(o.matrixWorld.clone());
+      old.push(o);
+      return;
+    }
     const attrs = Object.keys(o.geometry.attributes).sort().join(',') + (o.geometry.index ? '|i' : '|n');
     // 依位置分區（每區約模型半徑的 1/2）：合併後仍能把畫面外的區塊略過不畫
     if (!o.geometry.boundingSphere) o.geometry.computeBoundingSphere();
@@ -397,8 +442,21 @@ function mergeStatic() {
     g.verts += n;
     old.push(o);
   });
-  const oldGeos = new Set(old.map((o) => o.geometry));
-  for (const o of old) o.parent.remove(o);
+  const instGeos = new Set([...inst.values()].map((ig) => ig.geo));
+  const oldGeos = new Set(old.map((o) => o.geometry).filter((g) => !instGeos.has(g)));
+  // v0.10.7：glTF 只有一個 primitive 的節點，網格就是節點本身，巢狀的群組／元件是它的子物件。
+  // 大模型（keepRepeated）時子物件可能沒有合併（重複 ≥ 4 次的元件）：整個拿掉會連子物件一起不見
+  // （使用者 2026-12-07 的案子：沙發、桌子、牆板都不見）。有子物件的留在原位，只是不畫、不點選（layers 全關，子物件照常）。
+  let kept = 0;
+  for (const o of old) {
+    if (o.children.length) {
+      o.geometry = EMPTY_GEO;
+      o.layers.disableAll();
+      kept++;
+    } else {
+      o.parent.remove(o);
+    }
+  }
   oldGeos.forEach((g) => g.dispose());
   const holder = new THREE.Group();
   holder.name = '合併網格';
@@ -418,17 +476,29 @@ function mergeStatic() {
       merged.push({ obj, switches: g.switches, isLine: g.isLine });
     }
   }
+  let instCount = 0;
+  for (const ig of inst.values()) {
+    const im = new THREE.InstancedMesh(ig.geo, ig.mat, ig.mats.length);
+    ig.mats.forEach((m, k) => im.setMatrixAt(k, m));
+    im.instanceMatrix.needsUpdate = true;
+    im.computeBoundingSphere();
+    im.matrixAutoUpdate = false;
+    meshObjects.push(im);
+    holder.add(im);
+    merged.push({ obj: im, switches: ig.switches, isLine: false });
+    instCount += ig.mats.length;
+  }
   model.add(holder); // 跟著 model 一起移除／釋放；holder 本身沒有縮放（座標已是世界座標）
   holder.matrixAutoUpdate = false;
   holder.matrix.copy(model.matrixWorld).invert();
   holder.updateMatrixWorld(true);
-  window.__skpvMerge = { from: old.length, to: merged.length, totalVerts: total, keepRepeated };
+  window.__skpvMerge = { from: old.length, to: merged.length, totalVerts: total, keepRepeated, placeholders: kept, instanced: inst.size, instances: instCount, smallMerged: smallRepeated.size };
 }
 // 測試用：符合條件（標記／pid）的節點底下有沒有看得到的面
 function shownBy(test) {
   let shown = false;
   model.traverseVisible((o) => {
-    if (shown || !o.isMesh) return;
+    if (shown || !o.isMesh || o.geometry === EMPTY_GEO) return;
     const m = merged.find((x) => x.obj === o);
     if (m) { if (m.switches.some((s) => test(s.userData || {}))) shown = true; return; }
     for (let p = o; p; p = p.parent) if (p.userData && test(p.userData)) { shown = true; return; }
@@ -451,7 +521,7 @@ function refreshMerged() {
 function scenePivot(eye, dir) {
   const far = eye.distanceTo(bounds.center) + bounds.radius * 2;
   const rc = new THREE.Raycaster(eye, dir, 0.02, far);
-  const hit = rc.intersectObjects(getPickables().meshes, false).find((h) => h.distance > 0.05);
+  const hit = rc.intersectObjects(getPickables().meshes, false).find((h) => h.distance > 0.05 && kept(h.point));
   if (hit) return { point: hit.point.clone(), how: 'hit' };
   let t = bounds.center.clone().sub(eye).dot(dir);
   if (!(t > bounds.radius * 0.05)) t = Math.max(bounds.radius * 0.5, 1);
@@ -586,6 +656,7 @@ function getPickables() {
   const lines = [];
   if (model) {
     model.traverseVisible((o) => {
+      if (o.geometry === EMPTY_GEO) return; // 合併後留在原位的節點（v0.10.7）
       if (o.isMesh) meshes.push(o);
       else if (o.isLineSegments) lines.push(o);
     });
@@ -601,7 +672,7 @@ function pick(x, y, pointerType = 'touch', prefer = 'vertex') {
   const ndc = new THREE.Vector2((x / stage.clientWidth) * 2 - 1, -(y / stage.clientHeight) * 2 + 1);
   raycaster.setFromCamera(ndc, camera);
   const { meshes, lines } = getPickables();
-  const faceHits = raycaster.intersectObjects(meshes, false);
+  const faceHits = raycaster.intersectObjects(meshes, false).filter((h) => kept(h.point));
   const face = faceHits[0] || null;
   const refDist = face ? face.distance : camera.position.distanceTo(controls.target);
   const wpp = worldPerPixel(camera.isOrthographicCamera ? 1 : refDist);
@@ -614,6 +685,7 @@ function pick(x, y, pointerType = 'touch', prefer = 'vertex') {
     raycaster.params.Line = { threshold: (wpp * R) / s };
     l.raycast(raycaster, lineHits);
   }
+  lineHits = lineHits.filter((h) => kept(h.point));
   lineHits.sort((p, q) => p.distance - q.distance);
   // 被面擋住的邊不要
   if (face) lineHits = lineHits.filter((h) => h.distance <= face.distance + wpp * R * 1.5);
@@ -631,7 +703,13 @@ function pick(x, y, pointerType = 'touch', prefer = 'vertex') {
   }
   if (face && face.face) {
     const pos = face.object.geometry.attributes.position;
-    for (const k of ['a', 'b', 'c']) cands.push(tmp.fromBufferAttribute(pos, face.face[k]).applyMatrix4(face.object.matrixWorld).clone());
+    const im = face.instanceId != null && face.object.isInstancedMesh ? new THREE.Matrix4() : null; // v0.10.7：InstancedMesh 要先套這個實例的矩陣
+    if (im) face.object.getMatrixAt(face.instanceId, im);
+    for (const k of ['a', 'b', 'c']) {
+      tmp.fromBufferAttribute(pos, face.face[k]);
+      if (im) tmp.applyMatrix4(im);
+      cands.push(tmp.applyMatrix4(face.object.matrixWorld).clone());
+    }
   }
   if (prefer === 'vertex') {
     // 被面擋住的端點不要；螢幕上重疊的端點（例如平面圖上同一個角的上下兩點）取離眼睛近的
@@ -875,7 +953,7 @@ controls.addEventListener('change', () => {
       const dir = controls.target.clone().sub(camera.position).normalize();
       const from = controls.target.clone().addScaledVector(dir, 0.05);
       const rc = new THREE.Raycaster(from, dir, 0, bounds.radius * 2);
-      const hit = rc.intersectObjects(getPickables().meshes, false)[0];
+      const hit = rc.intersectObjects(getPickables().meshes, false).find((h) => kept(h.point));
       const ahead = hit ? d + 0.05 + hit.distance : Math.max(bounds.radius * 0.1, 1);
       controls.target.copy(camera.position).addScaledVector(dir, Math.max(ahead, near * 4));
       lastPivot = 'push';
@@ -940,6 +1018,9 @@ window.skpv = {
   tagShown(tag) { return shownBy((u) => u.tag === tag); },
   pidShown(pid) { return shownBy((u) => u.pid === pid); },
   get mergeInfo() { return window.__skpvMerge || null; },
+  // 測試用：目前的剖面（世界座標，法線＋常數）、某一點有沒有被切掉
+  sectionInfo() { return section ? { normal: section.normal.toArray().map((v) => +v.toFixed(4)), constant: +section.constant.toFixed(4) } : null; },
+  keptAt(p) { return kept(new THREE.Vector3(p[0], p[1], p[2])); },
   // 測試用：效能數字（draw call、三角形、GPU 記憶體估計）
   perfInfo() {
     const gl = renderer.getContext();
