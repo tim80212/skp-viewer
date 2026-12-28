@@ -866,6 +866,93 @@ function onTap(x, y, pointerType) {
   }
 }
 
+// ---------- 每次操作開始時重新量「中心距離」（v0.10.9） ----------
+// OrbitControls 的旋轉半徑、縮放一步多大、平移一個像素多遠，全部照「眼睛到中心（target）的距離」算。
+// 以前只有切換場景時量一次；平移、旋轉、穿過牆走到別的地方以後，那個距離跟眼前的東西沒關係了：
+// 轉起來甩很大一圈、縮放幾乎不動或一下衝過頭、平移跟不上手指。
+// 現在每個手勢開始時，沿視線方向把中心放到「手指／游標下（旋轉是畫面中央）看得到的面」的深度。
+// 中心一定在視線上，所以畫面不會跳。
+const navRay = new THREE.Raycaster();
+const viewDir = () => new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+// 畫面上一點（px）看到的面，沿視線方向離眼睛多深；沒有面回傳 null
+function depthAt(x, y) {
+  const ndc = new THREE.Vector2((x / stage.clientWidth) * 2 - 1, -(y / stage.clientHeight) * 2 + 1);
+  navRay.setFromCamera(ndc, camera);
+  // 平行投影的眼睛後面也看得到（near 是負的）：射線從最前面開始
+  if (camera.isOrthographicCamera) navRay.ray.origin.addScaledVector(navRay.ray.direction, camera.near);
+  const hit = navRay.intersectObjects(getPickables().meshes, false).find((q) => kept(q.point));
+  return hit ? hit.point.sub(camera.position).dot(viewDir()) : null;
+}
+function refocus(kind, x, y) {
+  if (!model) return;
+  anim = null; // 場景動畫中就開始操作：以手指為準
+  camera.updateMatrixWorld();
+  const mid = () => depthAt(stage.clientWidth / 2, stage.clientHeight / 2);
+  const at = () => (x == null ? null : depthAt(x, y));
+  let d;
+  if (kind === 'rotate') {
+    d = mid();
+    // 中央看出去是空的，或遠遠超過手指下的東西（例如從門窗看到外面）：用手指下的，才不會甩一大圈
+    const f = d == null || d > bounds.radius * 0.3 ? at() : null;
+    if (f != null && (d == null || d > f * 3)) d = f;
+  } else {
+    d = at();
+    if (d == null) d = mid();
+  }
+  lastPivot = 'gesture';
+  if (d == null) {
+    // 都沒有東西：模型中心的深度；看著別的方向時用到模型中心的距離（在模型裡面就用半徑的一半）
+    const c = bounds.center.clone().sub(camera.position);
+    d = c.dot(viewDir());
+    if (!(d > bounds.radius * 0.05)) d = c.length() > bounds.radius ? c.length() : Math.max(bounds.radius * 0.5, 1);
+    lastPivot = 'gesture-empty';
+  }
+  if (camera.isOrthographicCamera && d < 1) {
+    // 平行投影前後移動眼睛畫面不變：東西在眼睛後面時先退到它前面
+    camera.position.addScaledVector(viewDir(), d - 1);
+    d = 1;
+  }
+  d = THREE.MathUtils.clamp(d, controls.minDistance, controls.maxDistance);
+  controls.target.copy(camera.position).addScaledVector(viewDir(), d);
+  lastDist = d;
+}
+// 掛在外層、capture：一定比 OrbitControls 先執行。按下後真的移動了才量（點一下不用量）
+const nav = new Map(); // pointerId -> { x, y }
+let navReady = false;
+let wheelAt = { t: -1e9, x: 0, y: 0 };
+const local = (e) => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+const navEnd = (e) => { if (nav.delete(e.pointerId)) navReady = false; };
+stage.addEventListener('pointerdown', (e) => {
+  if (e.target !== canvas) return;
+  const [x, y] = local(e);
+  const pan = e.pointerType !== 'touch' && (e.button !== 0) !== (e.ctrlKey || e.metaKey || e.shiftKey);
+  nav.set(e.pointerId, { x, y, pan });
+  navReady = false;
+}, true);
+stage.addEventListener('pointermove', (e) => {
+  const p = nav.get(e.pointerId);
+  if (!p || navReady) return;
+  navReady = true;
+  const all = [...nav.values()];
+  const x = all.reduce((s, q) => s + q.x, 0) / all.length;
+  const y = all.reduce((s, q) => s + q.y, 0) / all.length;
+  refocus(all.length > 1 || p.pan ? 'zoom' : 'rotate', x, y);
+}, true);
+stage.addEventListener('pointerup', navEnd, true);
+stage.addEventListener('pointercancel', navEnd, true);
+stage.addEventListener('wheel', (e) => {
+  if (e.target !== canvas) return;
+  const [x, y] = local(e);
+  const now = performance.now();
+  // 連續滾動算同一個手勢；停一下或游標移到別的地方才重新量
+  if (now - wheelAt.t > 250 || Math.hypot(x - wheelAt.x, y - wheelAt.y) > 24) {
+    refocus('zoom', x, y);
+    wheelAt.x = x;
+    wheelAt.y = y;
+  }
+  wheelAt.t = performance.now();
+}, { capture: true, passive: true });
+
 // 點一下（沒有拖曳）才算量測；拖曳仍然是旋轉
 const downs = new Map();
 canvas.addEventListener('pointerdown', (e) => {
@@ -936,7 +1023,7 @@ function drawOverlay() {
 
 // ---------- 主迴圈：有變動才重畫（省電） ----------
 // 縮放／旋轉時：
-// 1. 拉近到旋轉中心附近（< 25 cm 或模型半徑 1%）時，把中心往前移到下一個面（或前方一段距離），
+// 1. 拉近到旋轉中心附近（模型半徑 1%，最多 25 cm；v0.10.9 以前大模型會在幾公尺外就跳過去）時，把中心往前移到下一個面（或前方一段距離），
 //    不然每一步都只走「剩下距離的 5%」，越近越慢、看起來像拉不動（跟 SketchUp 一樣可以一直往前推）。
 // 2. 移動中把解析度降到 1.25 倍，停下 250 ms 後恢復（手機 GPU 每幀要填的像素少一半以上）。
 let lastDist = Infinity;
@@ -948,7 +1035,7 @@ controls.addEventListener('change', () => {
   dirty = true;
   if (model && !anim && camera.isPerspectiveCamera) {
     const d = camera.position.distanceTo(controls.target);
-    const near = Math.max(0.25, bounds.radius * 0.01);
+    const near = THREE.MathUtils.clamp(bounds.radius * 0.01, 0.05, 0.25);
     if (d < near && d < lastDist - 1e-6) {
       const dir = controls.target.clone().sub(camera.position).normalize();
       const from = controls.target.clone().addScaledVector(dir, 0.05);
