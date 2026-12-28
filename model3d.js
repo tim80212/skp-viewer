@@ -345,6 +345,7 @@ function goScene(i, animate) {
   const entries = sceneEntries();
   const s = entries[i];
   if (!s) { fitAll(); return; }
+  if (i !== activeScene && measure.a && !measure.b) clearMeasure(); // v0.10.10：量到一半換場景＝取消（量完的留著）
   activeScene = i;
   document.querySelectorAll('#scenes .scene').forEach((b, k) => b.classList.toggle('active', k === i));
   const btn = document.querySelectorAll('#scenes .scene')[i];
@@ -812,6 +813,30 @@ function setMeasureLine(a, b) {
   dirty = true;
 }
 
+// 點了第一點、還沒點第二點：從第一點往兩邊畫紅／綠／藍三條半透明虛線，提示 SketchUp 的軸向（v0.10.10）。
+// 跟量測線一樣畫在 HTML 疊圖：不會被牆擋住，也點不到（點選只看模型的網格）。
+// 長度照螢幕大小算（每邊約畫面短邊的 1/5），拉近拉遠都差不多長；鎖軸時那一條加粗、其他的更淡。
+const GUIDE_LEN = 0.2;
+function axisGuides() {
+  if (mode !== 'measure' || !measure.a || measure.b) return '';
+  const o = measure.a.point;
+  const W = stage.clientWidth;
+  const H = stage.clientHeight;
+  const depth = o.clone().sub(camera.position).dot(camera.getWorldDirection(new THREE.Vector3()));
+  const persp = camera.isPerspectiveCamera;
+  if (persp && depth <= camera.near * 2) return ''; // 第一點在眼睛後面
+  let len = worldPerPixel(persp ? depth : 1) * Math.min(W, H) * GUIDE_LEN;
+  if (persp) len = Math.min(len, depth * 0.6); // 朝眼睛的那一頭不會跑到眼睛後面
+  const lines = AXIS_ORDER.map((k) => {
+    const p = toScreen(o.clone().addScaledVector(AXES[k].world, -len));
+    const q = toScreen(o.clone().addScaledVector(AXES[k].world, len));
+    const on = axisLocked() && axes.has(k);
+    const op = on ? 0.95 : axisLocked() ? 0.35 : 0.6;
+    return `<line data-axis="${k}" x1="${p.x.toFixed(1)}" y1="${p.y.toFixed(1)}" x2="${q.x.toFixed(1)}" y2="${q.y.toFixed(1)}" stroke="${AXES[k].css}" stroke-width="${on ? 5 : 3}" stroke-opacity="${op}" stroke-dasharray="9 6"/>`;
+  });
+  return `<svg class="mlines guides" width="100%" height="100%">${lines.join('')}</svg>`;
+}
+
 // 世界座標（公尺、Y 朝上）→ SketchUp 軸向的公釐
 function suMM(v) {
   return { x: v.x * 1000, y: -v.z * 1000, z: v.y * 1000 };
@@ -985,6 +1010,7 @@ function drawOverlay() {
     if (s.z > 1) return '';
     return `<div class="dot ${p.type} ${cls}" style="left:${s.x}px;top:${s.y}px"></div>`;
   };
+  html += axisGuides();
   if (measure.segs) {
     // 線段兩端投影到螢幕；在相機後面的端點先截到近平面上
     const lines = [];
