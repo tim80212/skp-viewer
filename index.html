@@ -87,7 +87,10 @@
   <div id="stage">
     <canvas id="view"></canvas>
     <div id="overlay"></div>
-    <div id="readout" hidden></div>
+    <div id="mtop">
+      <div id="readout" hidden></div>
+      <div id="mbar" hidden><span id="mcount" class="small"></span><button id="mdel">刪除這段</button><button id="mclear">清除全部</button></div>
+    </div>
     <div id="hint" hidden></div>
     <div id="axes" hidden role="radiogroup" aria-label="鎖定軸向（單選，再按一次取消）">
       <span class="small">鎖軸</span>
@@ -116,6 +119,7 @@
     <button class="tool active" data-mode="orbit"><span class="ic">⟳</span><span>瀏覽</span></button>
     <button class="tool" data-mode="measure"><span class="ic">📏</span><span>量距離</span></button>
     <button class="tool" data-mode="edge"><span class="ic">╱</span><span>點邊長</span></button>
+    <button class="tool" data-mode="area"><span class="ic">▨</span><span>量面積</span></button>
     <button class="tool toggle on" id="edges-btn"><span class="ic">▭</span><span>邊線</span></button>
     <button class="tool" id="home-btn"><span class="ic">⌂</span><span>重設</span></button>
   </footer>

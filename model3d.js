@@ -5,6 +5,7 @@ import { OrbitControls } from './lib/OrbitControls.js';
 import { GLTFLoader } from './lib/GLTFLoader.js';
 import { mergeGeometries } from './lib/BufferGeometryUtils.js';
 import * as mem from './memory.js';
+import { cutMesh, fillLoops, makeFrame } from './section.js';
 import * as share from './share.js';
 
 const FORMAT_VERSION = 1;
@@ -114,24 +115,164 @@ function draw() {
 // ---------- 剖面（v0.10.7）----------
 // 匯出程式記下每個場景啟用中的剖面（模型最外層）：plane＝[a, b, c, d]，SketchUp 座標（英寸、Z 朝上），a·x+b·y+c·z+d ≥ 0 那側留著。
 // 用根節點（SketchUp → 公尺、Y 朝上）的矩陣換成世界座標，整個模型一起切（three.js 的 clippingPlanes 也是留正的那一側）。
-// 點選／旋轉中心／量測：被切掉那一側的面不算（raycast 不管 clipping）。切口沒有補面（SketchUp 的剖面填色），牆看起來是空心的。
+// 點選／旋轉中心／量測：被切掉那一側的面不算（raycast 不管 clipping）。
+// v0.11.1：
+// - 群組／元件裡面的剖面（parts）：只切那個容器。容器底下的網格換成自己的一份材質，用材質的 clippingPlanes 切
+//   （材質不同，合併和 InstancedMesh 自然會分開）。舊檔沒有 parts，照舊。
+// - 切口補面：載入時（合併之前，還分得出哪個面屬於哪個容器）對每個用到的剖面算一次，見 section.js。
 const NO_CLIP = [];
+const CAP_COLOR = 0x41464c;
 let section = null;
 const sectionList = [];
-function setSection(sec) {
-  section = null;
-  sectionList.length = 0;
-  const p = sec && Array.isArray(sec.plane) && sec.plane.length === 4 && sec.plane.every(Number.isFinite) ? sec.plane : null;
-  const root = p && model ? model.getObjectByName('SketchUp') || model : null;
-  if (p && root) {
-    root.updateMatrixWorld(true);
-    section = new THREE.Plane(new THREE.Vector3(p[0], p[1], p[2]), p[3]).applyMatrix4(root.matrixWorld);
-    sectionList.push(section);
+let clipGroups = new Map(); // 會被容器剖面切到的網格，依「上層有哪些這種容器」分組：{ nodes, mats }
+let caps = []; // { id: 哪個剖面, obj, switches }
+let activePlanes = new Set();
+renderer.localClippingEnabled = true;
+const goodPlane = (p) => Array.isArray(p) && p.length === 4 && p.every(Number.isFinite);
+const planeIn = (p, node) => new THREE.Plane(new THREE.Vector3(p[0], p[1], p[2]), p[3]).applyMatrix4(node.matrixWorld);
+const rootNode = () => model.getObjectByName('SketchUp') || model;
+// 場景的剖面記錄 → [{ id, plane（世界座標）, node（null＝整個模型） }]
+function sectionPlanes(sec) {
+  const out = [];
+  if (!sec || !model) return out;
+  if (goodPlane(sec.plane)) out.push({ id: `m|${sec.plane}`, plane: planeIn(sec.plane, rootNode()), node: null });
+  for (const part of Array.isArray(sec.parts) ? sec.parts : []) {
+    if (!goodPlane(part.plane)) continue;
+    const pids = new Set(part.pids || []);
+    for (const t of taggedNodes) if (t.pid != null && pids.has(t.pid)) out.push({ id: `${t.obj.id}|${part.plane}`, plane: planeIn(part.plane, t.obj), node: t.obj });
   }
+  return out;
+}
+function setSection(sec) {
+  const list = sectionPlanes(sec);
+  const main = list.find((s) => !s.node);
+  section = main ? main.plane : null;
+  sectionList.length = 0;
+  if (section) sectionList.push(section);
+  for (const g of clipGroups.values()) {
+    const planes = list.filter((s) => s.node && g.nodes.includes(s.node)).map((s) => s.plane);
+    for (const m of g.mats.values()) m.clippingPlanes = planes.length ? planes : null;
+  }
+  activePlanes = new Set(list.map((s) => s.id));
+  refreshCaps();
+  pickables = null;
   dirty = true;
+}
+function refreshCaps() {
+  for (const c of caps) c.obj.visible = activePlanes.has(c.id) && c.switches.every((s) => s.visible);
 }
 // 這個點在剖面留下來的那一側（沒有剖面＝都算）
 function kept(pt) { return !section || section.distanceToPoint(pt) >= -1e-4; }
+// 射線打到的點沒有被切掉（包含容器自己的剖面）
+function keptHit(q) {
+  const own = q.object.material.clippingPlanes;
+  return kept(q.point) && (!own || own.every((p) => p.distanceToPoint(q.point) >= -1e-4));
+}
+// 某個網格上層有哪些節點在 set 裡
+function ancestorsIn(o, set) {
+  const out = [];
+  for (let p = o; p && p !== model; p = p.parent) if (set.has(p)) out.push(p);
+  return out;
+}
+// 會被場景切換顯示／隱藏的節點
+function switchableNodes() {
+  const tags = new Set();
+  const pids = new Set();
+  for (const s of sceneEntries()) {
+    (s.hiddenTags || []).forEach((t) => tags.add(t));
+    (s.hiddenPids || []).forEach((p) => pids.add(p));
+  }
+  return new Set(taggedNodes.filter((n) => (n.tag && tags.has(n.tag)) || (n.pid != null && pids.has(n.pid))).map((n) => n.obj));
+}
+function clipMaterial(o, base) {
+  const nodes = o.userData.skpvClip;
+  if (!nodes) return base;
+  const g = clipGroups.get(nodes.map((x) => x.id).join(','));
+  let m = g.mats.get(base);
+  if (!m) { m = base.clone(); m.name = base.name; g.mats.set(base, m); }
+  return m;
+}
+function prepareSections() {
+  clipGroups = new Map();
+  caps = [];
+  activePlanes = new Set();
+  const planes = new Map();
+  let inward = true;
+  for (const s of sceneEntries()) {
+    const list = sectionPlanes(s.section);
+    if (list.length && s.section.fill !== true) inward = false;
+    for (const p of list) planes.set(p.id, p);
+  }
+  if (!planes.size) return null;
+  const t0 = performance.now();
+  const clipNodes = new Set([...planes.values()].filter((p) => p.node).map((p) => p.node));
+  if (clipNodes.size) for (const o of [...meshObjects, ...lineObjects]) {
+    const nodes = ancestorsIn(o, clipNodes);
+    if (!nodes.length) continue;
+    const key = nodes.map((x) => x.id).join(',');
+    if (!clipGroups.has(key)) clipGroups.set(key, { nodes, mats: new Map() });
+    o.userData.skpvClip = nodes;
+    o.material = clipMaterial(o, o.material);
+  }
+  if (params.get('caps') === '0') return null; // 測試／比較用：不補面
+  const switchable = switchableNodes();
+  // 每個容器（最近的群組／元件）一包；同一個容器裡標記不同、會分開切換的也分開
+  const items = new Map();
+  for (const o of meshObjects) {
+    let c = o;
+    while (c.parent && c !== model && !(c.userData && c.userData.pid != null)) c = c.parent;
+    const sw = ancestorsIn(o, switchable);
+    const key = `${c.id}|${sw.map((x) => x.id).join(',')}`;
+    let it = items.get(key);
+    if (!it) items.set(key, (it = { node: c, sw, clip: o.userData.skpvClip || null, any: o, meshes: [] }));
+    if (!o.geometry.boundingSphere) o.geometry.computeBoundingSphere();
+    it.meshes.push({ o, sphere: o.geometry.boundingSphere.clone().applyMatrix4(o.matrixWorld) });
+  }
+  const holder = new THREE.Group();
+  holder.name = '剖面切口';
+  const capMat = new THREE.MeshBasicMaterial({ color: CAP_COLOR, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
+  const lineMat = new THREE.LineBasicMaterial({ color: 0x15181b });
+  let polys = 0;
+  let segCount = 0;
+  for (const p of planes.values()) {
+    const frame = makeFrame(p.plane, bounds.center);
+    const groups = new Map();
+    for (const it of items.values()) {
+      if (p.node) { let q = it.node; while (q && q !== p.node) q = q.parent; if (!q) continue; }
+      const segs = [];
+      for (const m of it.meshes) if (Math.abs(p.plane.distanceToPoint(m.sphere.center)) <= m.sphere.radius) cutMesh(m.o.geometry, m.o.matrixWorld, frame, segs);
+      if (!segs.length) continue;
+      segCount += segs.length / 4;
+      const key = `${it.sw.map((x) => x.id).join(',')}|${(it.clip || []).map((x) => x.id).join(',')}`;
+      let g = groups.get(key);
+      if (!g) groups.set(key, (g = { it, pos: [], idx: [], line: [] }));
+      const put = (arr, x, y, h) => arr.push(frame.u[0] * x + frame.v[0] * y + frame.n[0] * h, frame.u[1] * x + frame.v[1] * y + frame.n[1] * h, frame.u[2] * x + frame.v[2] * y + frame.n[2] * h);
+      // 往留下來的那一側移 0.5 mm：剛好在平面上會被剖面自己切掉
+      for (let i = 0; i < segs.length; i += 2) put(g.line, segs[i], segs[i + 1], 0.001);
+      for (const f of fillLoops(segs, { fillInward: inward })) {
+        const base = g.pos.length / 3;
+        for (const [x, y] of f.pts) put(g.pos, x, y, 0.0005);
+        for (const k of f.tris) g.idx.push(base + k);
+        polys++;
+      }
+    }
+    for (const g of groups.values()) {
+      const add = (Type, geo, mat) => {
+        const obj = new Type(geo, clipMaterial(g.it.any, mat));
+        obj.position.set(...frame.o);
+        obj.visible = false;
+        holder.add(obj);
+        caps.push({ id: p.id, obj, switches: g.it.sw });
+      };
+      if (g.idx.length) add(THREE.Mesh, new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(g.pos, 3)).setIndex(g.idx), capMat);
+      add(THREE.LineSegments, new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(g.line, 3)), lineMat);
+    }
+  }
+  holder.matrixAutoUpdate = false;
+  holder.matrix.copy(model.matrixWorld).invert();
+  window.__skpvCaps = { planes: planes.size, polys, segs: segCount, objs: caps.length, ms: Math.round(performance.now() - t0) };
+  return holder;
+}
 
 // ---------- 畫面大小 ----------
 function resize() {
@@ -261,14 +402,19 @@ function setModel(root, extras) {
   orthoCam.far = bounds.radius * 20 + 100;
   controls.maxDistance = bounds.radius * 8;
   controls.minDistance = 0.02;
+  const capHolder = prepareSections(); // 合併之前算（還分得出哪個面屬於哪個容器）
   mergeStatic();
+  if (capHolder) { // 合併之後才放進來，不然切口也會被合併掉、關不起來
+    model.add(capHolder);
+    capHolder.updateMatrixWorld(true);
+  }
   // 手機：邊線非常多時先關掉（看不到的邊線不會佔顯示記憶體），使用者可以自己打開
   let segs = 0;
   for (const l of lineObjects) segs += (l.geometry.index ? l.geometry.index.count : l.geometry.attributes.position.count) / 2;
   edgesAutoOff = mem.DEVICE === 'phone' && segs > 1000000;
   loadInfo.edgeSegments = segs;
   app.classList.remove('empty');
-  clearMeasure();
+  clearItems();
   setEdges(!edgesAutoOff);
   buildSceneList();
   const start = data.selectedScene != null && data.scenes[data.selectedScene] ? data.selectedScene + 1 : 0;
@@ -345,7 +491,7 @@ function goScene(i, animate) {
   const entries = sceneEntries();
   const s = entries[i];
   if (!s) { fitAll(); return; }
-  if (i !== activeScene && measure.a && !measure.b) clearMeasure(); // v0.10.10：量到一半換場景＝取消（量完的留著）
+  if (i !== activeScene) leaveScene(i); // 量到一半＝取消；量完的先收起來，切回來再顯示（v0.11.0）
   activeScene = i;
   document.querySelectorAll('#scenes .scene').forEach((b, k) => b.classList.toggle('active', k === i));
   const btn = document.querySelectorAll('#scenes .scene')[i];
@@ -383,13 +529,7 @@ function mergeStatic() {
   merged = [];
   plainLines = lineObjects.slice();
   if (params.get('merge') === '0') return; // 測試／比較用：不合併
-  const hideTags = new Set();
-  const hidePids = new Set();
-  for (const s of sceneEntries()) {
-    (s.hiddenTags || []).forEach((t) => hideTags.add(t));
-    (s.hiddenPids || []).forEach((p) => hidePids.add(p));
-  }
-  const switchable = new Set(taggedNodes.filter((n) => (n.tag && hideTags.has(n.tag)) || (n.pid != null && hidePids.has(n.pid))).map((n) => n.obj));
+  const switchable = switchableNodes();
   model.updateMatrixWorld(true);
   // 記憶體保險：全部展開超過 400 萬個頂點時，重複很多次的元件（同一網格 ≥ 4 份）保留原樣不合併
   const uses = new Map();
@@ -507,6 +647,7 @@ function shownBy(test) {
   return shown;
 }
 function refreshMerged() {
+  refreshCaps();
   for (const l of plainLines) l.visible = edgesOn;
   for (const m of merged) {
     let v = m.switches.every((s) => s.visible);
@@ -522,7 +663,7 @@ function refreshMerged() {
 function scenePivot(eye, dir) {
   const far = eye.distanceTo(bounds.center) + bounds.radius * 2;
   const rc = new THREE.Raycaster(eye, dir, 0.02, far);
-  const hit = rc.intersectObjects(getPickables().meshes, false).find((h) => h.distance > 0.05 && kept(h.point));
+  const hit = rc.intersectObjects(getPickables().meshes, false).find((h) => h.distance > 0.05 && keptHit(h));
   if (hit) return { point: hit.point.clone(), how: 'hit' };
   let t = bounds.center.clone().sub(eye).dot(dir);
   if (!(t > bounds.radius * 0.05)) t = Math.max(bounds.radius * 0.5, 1);
@@ -616,6 +757,7 @@ $('#edges-btn').addEventListener('click', () => setEdges(!edgesOn));
 // ---------- 工具模式 ----------
 const HINTS = {
   measure: '點第一點，再點第二點（會吸附端點、邊線）',
+  area: '點一個面，顯示面積',
   edge: '點一條邊線，顯示長度',
 };
 function setMode(m) {
@@ -634,7 +776,7 @@ document.querySelectorAll('.tool[data-mode]').forEach((b) => b.addEventListener(
 const raycaster = new THREE.Raycaster();
 const tmpV = new THREE.Vector3();
 const tmpQ = new THREE.Quaternion();
-const measure = { a: null, b: null, line: null, preview: null };
+const measure = { a: null, preview: null }; // 正在量的：第一點、滑鼠預覽。量完的在 items
 
 function snapRadius(pointerType) {
   return pointerType === 'mouse' ? 12 : 26;
@@ -673,7 +815,7 @@ function pick(x, y, pointerType = 'touch', prefer = 'vertex') {
   const ndc = new THREE.Vector2((x / stage.clientWidth) * 2 - 1, -(y / stage.clientHeight) * 2 + 1);
   raycaster.setFromCamera(ndc, camera);
   const { meshes, lines } = getPickables();
-  const faceHits = raycaster.intersectObjects(meshes, false).filter((h) => kept(h.point));
+  const faceHits = raycaster.intersectObjects(meshes, false).filter(keptHit);
   const face = faceHits[0] || null;
   const refDist = face ? face.distance : camera.position.distanceTo(controls.target);
   const wpp = worldPerPixel(camera.isOrthographicCamera ? 1 : refDist);
@@ -686,7 +828,7 @@ function pick(x, y, pointerType = 'touch', prefer = 'vertex') {
     raycaster.params.Line = { threshold: (wpp * R) / s };
     l.raycast(raycaster, lineHits);
   }
-  lineHits = lineHits.filter((h) => kept(h.point));
+  lineHits = lineHits.filter(keptHit);
   lineHits.sort((p, q) => p.distance - q.distance);
   // 被面擋住的邊不要
   if (face) lineHits = lineHits.filter((h) => h.distance <= face.distance + wpp * R * 1.5);
@@ -743,11 +885,79 @@ function pick(x, y, pointerType = 'touch', prefer = 'vertex') {
   return null;
 }
 
+// 取消正在量的（第一點、預覽、坐標軸），量完的不動
 function clearMeasure() {
-  measure.a = measure.b = measure.preview = measure.end = measure.segs = null;
+  measure.a = measure.preview = null;
+  selected = 0;
   $('#readout').hidden = true;
+  updateBar();
   dirty = true;
 }
+
+// ---------- 量完的尺寸（v0.11.0：可以連續量好幾段，每段的標籤都留在畫面上） ----------
+// 每一段記住是在哪個場景量的，只在那個場景顯示：標籤畫在最上層，不分場景的話別的房間的數字會穿牆疊在一起。
+// 剛量完的那一段是「選取中」；點標籤可以選別段（刪除、改鎖軸）。開始量下一段、換工具就不選。
+let items = []; // { id, kind: 'measure'｜'edge'｜'area', scene, a, b, segs, end, color, text, at, mm｜m2, mesh, key }
+let selected = 0;
+let nextId = 1;
+let labelRects = []; // 上一次畫的標籤位置，點選用
+const PING = 3.305785; // 1 坪＝3.305785 m²
+const sceneItems = () => items.filter((i) => i.scene === activeScene);
+const selectedItem = () => items.find((i) => i.id === selected) || null;
+function addItem(it) {
+  it.id = nextId++;
+  it.scene = activeScene;
+  items.push(it);
+  layoutItem(it);
+  selectItem(it.id);
+  return it;
+}
+function selectItem(id) {
+  selected = id;
+  for (const i of items) if (i.mesh) i.mesh.material.opacity = i.id === id ? 0.55 : 0.35;
+  const it = selectedItem();
+  if (it) showItem(it); else $('#readout').hidden = true;
+  updateBar();
+  dirty = true;
+}
+function dropMesh(it) {
+  if (!it.mesh) return;
+  scene.remove(it.mesh);
+  it.mesh.geometry.dispose();
+  it.mesh.material.dispose();
+}
+function removeItem(id) {
+  const it = items.find((i) => i.id === id);
+  if (!it) return;
+  dropMesh(it);
+  items = items.filter((i) => i !== it);
+  selectItem(0);
+}
+function clearItems() {
+  items.forEach(dropMesh);
+  items = [];
+  clearMeasure();
+}
+function leaveScene(next) {
+  const n = sceneItems().length;
+  clearMeasure();
+  for (const i of items) if (i.mesh) i.mesh.visible = i.scene === next;
+  if (n && model) toast(`這個場景量的 ${n} 段尺寸先收起來，切回來就會顯示`, 2200);
+}
+// 上方的「刪除這段／清除全部」：量測工具裡有尺寸時、或選了一段時才出現（「瀏覽」時不擋畫面，方便截圖）
+function updateBar() {
+  const n = sceneItems().length;
+  const sel = selectedItem();
+  $('#mbar').hidden = !(sel || (mode !== 'orbit' && items.length));
+  $('#mdel').hidden = !sel;
+  $('#mcount').textContent = `${n} 段`;
+}
+$('#mdel').addEventListener('click', () => removeItem(selected));
+$('#mclear').addEventListener('click', () => {
+  const other = items.length - sceneItems().length;
+  if (other) toast(`全部清掉了（包含其他場景量的 ${other} 段）`, 2200);
+  clearItems();
+});
 
 // ---------- 鎖軸（像 SketchUp 一樣用紅／綠／藍軸） ----------
 // 單選（v0.3.1 使用者要求）：一次只能鎖一個軸，選紅＝只量紅軸方向的距離；再按一次已選的＝取消，回到真實距離。
@@ -770,7 +980,6 @@ function lockedVector(a, b) {
   for (const k of AXIS_ORDER) if (axes.has(k)) out.addScaledVector(AXES[k].world, d.dot(AXES[k].world));
   return out;
 }
-let measureKind = 'measure';
 function setAxes(list) {
   axes = new Set(list.filter((k) => AXES[k]).slice(-1)); // 單選：只留一個
   try { localStorage.setItem('skpv-axes', JSON.stringify([...axes])); } catch (e) { /* 略過 */ }
@@ -780,9 +989,10 @@ function setAxes(list) {
     b.setAttribute('aria-checked', on ? 'true' : 'false');
   });
   $('#axes-state').textContent = axisLocked() ? `只量${axesName()}軸` : '真實距離';
-  if (measure.a && measure.b && measureKind === 'measure') { // 點完兩點後改勾選：立刻重算、重畫
-    setMeasureLine(measure.a.point, measure.b.point);
-    showDistance(measure.a, measure.b);
+  const it = selectedItem();
+  if (it && it.kind === 'measure') { // 選取中的那一段（剛量完的會自動選取）：立刻照新的鎖軸重算、重畫
+    layoutItem(it);
+    showItem(it);
   }
   dirty = true;
 }
@@ -791,25 +1001,25 @@ document.querySelectorAll('#axes [data-axis]').forEach((b) => b.addEventListener
   setAxes(axes.has(k) ? [] : [k]); // 再按一次已選的＝取消
 }));
 // 量測線畫在 HTML 疊圖（SVG，3 px 粗、手機上看得清楚），每次重畫時投影到螢幕
-// 沒鎖軸＝紅色直線；鎖軸＝原本兩點的灰色虛線＋該軸方向的分量（軸的顏色）
-function setMeasureLine(a, b) {
-  const segs = [];
-  if (measureKind === 'measure' && axisLocked()) {
-    segs.push({ a, b, color: '#555', dash: true, w: 2 });
-    const d = b.clone().sub(a);
-    let p = a.clone();
-    for (const k of AXIS_ORDER) {
-      if (!axes.has(k)) continue;
-      const q = p.clone().addScaledVector(AXES[k].world, d.dot(AXES[k].world));
-      segs.push({ a: p, b: q, color: AXES[k].css, w: 4 });
-      p = q;
-    }
-    measure.end = p;
+// 沒鎖軸＝紅色直線；鎖軸＝原本兩點的灰色虛線＋該軸方向的分量（軸的顏色）。每一段記住自己的鎖軸
+function layoutItem(it) {
+  if (it.kind === 'area') return;
+  const a = it.a.point;
+  const b = it.b.point;
+  const k = it.kind === 'measure' && axisLocked() ? [...axes][0] : '';
+  it.axis = k;
+  if (k) {
+    it.end = a.clone().add(lockedVector(a, b));
+    it.color = AXES[k].css;
+    it.segs = [{ a, b, color: '#555', dash: true, w: 2 }, { a, b: it.end, color: it.color, w: 4 }];
   } else {
-    segs.push({ a, b, color: '#d64545', w: 3 });
-    measure.end = b;
+    it.end = b;
+    it.color = '#d64545';
+    it.segs = [{ a, b, color: it.color, w: 3 }];
   }
-  measure.segs = segs;
+  it.mm = a.distanceTo(it.end) * 1000;
+  it.text = `${fmt(it.mm)} mm`;
+  it.at = a.clone().add(it.end).multiplyScalar(0.5);
   dirty = true;
 }
 
@@ -818,7 +1028,7 @@ function setMeasureLine(a, b) {
 // 長度照螢幕大小算（每邊約畫面短邊的 1/5），拉近拉遠都差不多長；鎖軸時那一條加粗、其他的更淡。
 const GUIDE_LEN = 0.2;
 function axisGuides() {
-  if (mode !== 'measure' || !measure.a || measure.b) return '';
+  if (mode !== 'measure' || !measure.a) return '';
   const o = measure.a.point;
   const W = stage.clientWidth;
   const H = stage.clientHeight;
@@ -844,50 +1054,117 @@ function suMM(v) {
 const fmt = (mm) => Math.round(mm).toLocaleString('en-US');
 const SNAP_NAME = { vertex: '端點', edge: '邊線上', face: '面上' };
 
-function showDistance(a, b, extra = '') {
-  const real = a.point.distanceTo(b.point) * 1000;
-  const locked = measureKind === 'measure' && axisLocked();
-  const d = locked ? lockedVector(a.point, b.point).length() * 1000 : real;
-  const pa = suMM(a.point);
-  const pb = suMM(b.point);
-  const comp = { x: Math.abs(pb.x - pa.x), y: Math.abs(pb.y - pa.y), z: Math.abs(pb.z - pa.z) };
+// 上方的結果卡。v0.5.1：只顯示數字（使用者要求：分量、吸附類型拿掉，畫面留給模型）。鎖軸時前面加一個小小的軸名
+function showItem(it) {
   const r = $('#readout');
   r.hidden = false;
-  // v0.5.1：只顯示數字（使用者要求：分量、吸附類型拿掉，畫面留給模型）。鎖軸時前面加一個小小的軸名。
-  const tag = locked ? `<span class="axtag" style="color:${AXES[[...axes][0]].css}">${axesName()}</span>` : '';
-  r.innerHTML = `<div class="big">${tag}${fmt(d)} mm</div>`;
-  void extra;
-  window.__skpvLastMeasure = { mm: d, real, axes: locked ? AXIS_ORDER.filter((k) => axes.has(k)).join('') : 'xyz', a: pa, b: pb, comp, types: [a.type, b.type] };
-  return d;
+  if (it.kind === 'area') {
+    r.innerHTML = `<div class="big area">${it.text}</div>`;
+    window.__skpvLastArea = { m2: it.m2, ping: it.m2 / PING, triangles: it.tris, text: it.text };
+    return;
+  }
+  const tag = it.axis ? `<span class="axtag" style="color:${it.color}">${AXES[it.axis].name}</span>` : '';
+  r.innerHTML = `<div class="big">${tag}${it.text}</div>`;
+  const pa = suMM(it.a.point);
+  const pb = suMM(it.b.point);
+  const comp = { x: Math.abs(pb.x - pa.x), y: Math.abs(pb.y - pa.y), z: Math.abs(pb.z - pa.z) };
+  window.__skpvLastMeasure = { mm: it.mm, real: it.a.point.distanceTo(it.b.point) * 1000, axes: it.axis || 'xyz', a: pa, b: pb, comp, types: [it.a.type, it.b.type] };
+}
+
+// ---------- 量面積（v0.11.0） ----------
+// 匯出時每個 SketchUp 面各自寫一組頂點（面和面不共用）→ 用頂點編號連起來的三角形剛好就是一整個面，
+// 不會跟旁邊同一平面、同材質的面混在一起；合併、InstancedMesh 之後也一樣。
+const faceRoots = new WeakMap(); // geometry → 每個頂點屬於哪個面（第一次點到這個網格才算）
+function rootsOf(geo) {
+  let r = faceRoots.get(geo);
+  if (r) return r;
+  const idx = geo.index.array;
+  r = new Uint32Array(geo.attributes.position.count);
+  for (let i = 0; i < r.length; i++) r[i] = i;
+  const find = (i) => { while (r[i] !== i) { r[i] = r[r[i]]; i = r[i]; } return i; };
+  for (let t = 0; t < idx.length; t += 3) {
+    const p = find(idx[t]);
+    r[find(idx[t + 1])] = p;
+    r[find(idx[t + 2])] = p;
+  }
+  for (let i = 0; i < r.length; i++) r[i] = find(i);
+  faceRoots.set(geo, r);
+  return r;
+}
+function pickArea(x, y) {
+  const ndc = new THREE.Vector2((x / stage.clientWidth) * 2 - 1, -(y / stage.clientHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  if (camera.isOrthographicCamera) raycaster.ray.origin.addScaledVector(raycaster.ray.direction, camera.near);
+  const hit = raycaster.intersectObjects(getPickables().meshes, false).find(keptHit);
+  if (!hit || !hit.object.geometry.index) return null;
+  const geo = hit.object.geometry;
+  const idx = geo.index.array;
+  const roots = rootsOf(geo);
+  const root = roots[hit.face.a];
+  // 一個面的三角形是連續的：從點到的那個往兩邊找
+  let lo = hit.faceIndex;
+  let hi = hit.faceIndex;
+  while (lo > 0 && roots[idx[(lo - 1) * 3]] === root) lo--;
+  while ((hi + 1) * 3 < idx.length && roots[idx[(hi + 1) * 3]] === root) hi++;
+  const mat = hit.object.matrixWorld.clone();
+  if (hit.object.isInstancedMesh) {
+    const im = new THREE.Matrix4();
+    hit.object.getMatrixAt(hit.instanceId, im);
+    mat.multiply(im);
+  }
+  const n = (hi - lo + 1) * 3;
+  const pos = new Float32Array(n * 3);
+  const v = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+  let m2 = 0;
+  for (let i = 0; i < n; i++) {
+    const p = v[i % 3].fromBufferAttribute(geo.attributes.position, idx[lo * 3 + i]).applyMatrix4(mat);
+    p.toArray(pos, i * 3);
+    if (i % 3 === 2) m2 += v[1].sub(v[0]).cross(v[2].sub(v[0])).length() / 2;
+  }
+  return { point: hit.point.clone(), pos, m2, tris: n / 3, key: `${hit.object.id}|${hit.instanceId ?? ''}|${root}`, clip: hit.object.material.clippingPlanes || null };
+}
+function addArea(f) {
+  const same = items.find((i) => i.key === f.key && i.scene === activeScene);
+  if (same) { selectItem(same.id); return; } // 點過的面再點一次：選取原本那一段
+  const geo = new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(f.pos, 3));
+  const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0x12a5b5, transparent: true, opacity: 0.55, side: THREE.DoubleSide,
+    depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
+  mesh.material.clippingPlanes = f.clip; // 容器自己的剖面
+  mesh.renderOrder = 2;
+  scene.add(mesh); // 不在 model 底下：點選、合併都不會碰到
+  addItem({ kind: 'area', key: f.key, mesh, tris: f.tris, m2: f.m2, at: f.point, color: '#0b7285', text: `${f.m2.toFixed(2)} m²（${(f.m2 / PING).toFixed(2)} 坪）` });
 }
 
 function onTap(x, y, pointerType) {
+  // 點到標籤＝選取那一段（正在找第二點時不算，標籤不能擋到量測）
+  if (!measure.a) {
+    const hit = labelRects.find((r) => x >= r.x0 - 4 && x <= r.x1 + 4 && y >= r.y0 - 6 && y <= r.y1 + 6);
+    if (hit) { selectItem(hit.id === selected ? 0 : hit.id); return; }
+  }
+  if (mode === 'orbit') { if (selected) selectItem(0); return; }
   if (mode === 'measure') {
     const p = pick(x, y, pointerType, 'vertex');
     if (!p) { toast('沒有點到模型', 1200); return; }
-    if (!measure.a || measure.b) {
+    if (!measure.a) {
       clearMeasure();
       measure.a = p;
       const r = $('#readout');
       r.hidden = false;
       r.innerHTML = `<div class="snap">第一點：${SNAP_NAME[p.type]}　請點第二點</div>`;
     } else {
-      measure.b = p;
-      measureKind = 'measure';
-      setMeasureLine(measure.a.point, measure.b.point);
-      showDistance(measure.a, measure.b);
+      const a = measure.a;
+      measure.a = measure.preview = null;
+      addItem({ kind: 'measure', a, b: p });
     }
     dirty = true;
   } else if (mode === 'edge') {
     const p = pick(x, y, pointerType, 'edge');
-    clearMeasure();
     if (!p) { toast('沒有點到邊線（請把邊線開啟、點靠近一點）', 1600); return; }
-    measure.a = { point: p.seg.a, type: 'vertex' };
-    measure.b = { point: p.seg.b, type: 'vertex' };
-    measureKind = 'edge';
-    setMeasureLine(p.seg.a, p.seg.b);
-    showDistance(measure.a, measure.b, '邊長');
-    dirty = true;
+    addItem({ kind: 'edge', a: { point: p.seg.a, type: 'vertex' }, b: { point: p.seg.b, type: 'vertex' } });
+  } else if (mode === 'area') {
+    const f = pickArea(x, y);
+    if (!f) { toast('沒有點到面', 1200); return; }
+    addArea(f);
   }
 }
 
@@ -905,7 +1182,7 @@ function depthAt(x, y) {
   navRay.setFromCamera(ndc, camera);
   // 平行投影的眼睛後面也看得到（near 是負的）：射線從最前面開始
   if (camera.isOrthographicCamera) navRay.ray.origin.addScaledVector(navRay.ray.direction, camera.near);
-  const hit = navRay.intersectObjects(getPickables().meshes, false).find((q) => kept(q.point));
+  const hit = navRay.intersectObjects(getPickables().meshes, false).find(keptHit);
   return hit ? hit.point.sub(camera.position).dot(viewDir()) : null;
 }
 function refocus(kind, x, y) {
@@ -987,7 +1264,7 @@ canvas.addEventListener('pointerdown', (e) => {
 canvas.addEventListener('pointerup', (e) => {
   const d = downs.get(e.pointerId);
   downs.delete(e.pointerId);
-  if (!d || d.multi || mode === 'orbit') return;
+  if (!d || d.multi || (mode === 'orbit' && !items.length)) return;
   if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 8 || performance.now() - d.t > 600) return;
   const r = canvas.getBoundingClientRect();
   onTap(e.clientX - r.left, e.clientY - r.top, e.pointerType);
@@ -1003,6 +1280,16 @@ canvas.addEventListener('pointermove', (e) => {
 document.addEventListener('gesturestart', (e) => e.preventDefault()); // iOS 不要整頁縮放
 
 // ---------- HTML 疊圖（量測點、標籤） ----------
+const LABEL_H = 26;
+const labelCtx = document.createElement('canvas').getContext('2d');
+const labelW = new Map();
+function labelWidth(text) {
+  if (!labelW.has(text)) {
+    labelCtx.font = `700 15px ${getComputedStyle(document.body).fontFamily}`;
+    labelW.set(text, labelCtx.measureText(text).width + 18);
+  }
+  return labelW.get(text);
+}
 function drawOverlay() {
   let html = '';
   const dot = (p, cls) => {
@@ -1011,38 +1298,56 @@ function drawOverlay() {
     return `<div class="dot ${p.type} ${cls}" style="left:${s.x}px;top:${s.y}px"></div>`;
   };
   html += axisGuides();
-  if (measure.segs) {
-    // 線段兩端投影到螢幕；在相機後面的端點先截到近平面上
-    const lines = [];
-    for (const sg of measure.segs) {
-      let a = sg.a.clone().project(camera);
-      let b = sg.b.clone().project(camera);
-      if (a.z > 1 && b.z > 1) continue;
-      if (a.z > 1 || b.z > 1) {
-        const camDir = camera.getWorldDirection(new THREE.Vector3());
-        const near = camera.position.clone().addScaledVector(camDir, (camera.near || 0.05) * 2);
-        const da = sg.a.clone().sub(near).dot(camDir);
-        const db = sg.b.clone().sub(near).dot(camDir);
-        const t = da / (da - db);
-        const c = sg.a.clone().lerp(sg.b, t).project(camera);
-        if (a.z > 1) a = c; else b = c;
-      }
-      const W = stage.clientWidth;
-      const H = stage.clientHeight;
-      const X = (v) => ((v.x + 1) / 2 * W).toFixed(1);
-      const Y = (v) => ((1 - v.y) / 2 * H).toFixed(1);
-      lines.push(`<line x1="${X(a)}" y1="${Y(a)}" x2="${X(b)}" y2="${Y(b)}" stroke="${sg.color}" stroke-width="${sg.w}" stroke-linecap="round"${sg.dash ? ' stroke-dasharray="6 5"' : ''}/>`);
+  // 線段兩端投影到螢幕；在相機後面的端點先截到近平面上
+  const W = stage.clientWidth;
+  const H = stage.clientHeight;
+  const line = (sg) => {
+    let a = sg.a.clone().project(camera);
+    let b = sg.b.clone().project(camera);
+    if (a.z > 1 && b.z > 1) return '';
+    if (a.z > 1 || b.z > 1) {
+      const camDir = camera.getWorldDirection(new THREE.Vector3());
+      const near = camera.position.clone().addScaledVector(camDir, (camera.near || 0.05) * 2);
+      const da = sg.a.clone().sub(near).dot(camDir);
+      const db = sg.b.clone().sub(near).dot(camDir);
+      const t = da / (da - db);
+      const c = sg.a.clone().lerp(sg.b, t).project(camera);
+      if (a.z > 1) a = c; else b = c;
     }
-    html += `<svg class="mlines" width="100%" height="100%">${lines.join('')}</svg>`;
+    const X = (v) => ((v.x + 1) / 2 * W).toFixed(1);
+    const Y = (v) => ((1 - v.y) / 2 * H).toFixed(1);
+    return `<line x1="${X(a)}" y1="${Y(a)}" x2="${X(b)}" y2="${Y(b)}" stroke="${sg.color}" stroke-width="${sg.w}" stroke-linecap="round"${sg.dash ? ' stroke-dasharray="6 5"' : ''}/>`;
+  };
+  const list = sceneItems();
+  let lines = '';
+  let dots = '';
+  let labels = '';
+  labelRects = [];
+  // 選取中的先放（位置不動）；其他的跟已經放好的重疊就往上／下挪，用細線連回原來的位置
+  for (const it of [...list].sort((p, q) => (q.id === selected) - (p.id === selected) || p.id - q.id)) {
+    if (it.segs) {
+      lines += it.segs.map(line).join('');
+      dots += dot(it.a, 'done') + dot(it.b, 'done');
+    }
+    const s = toScreen(it.at);
+    if (s.z > 1 || s.x < -40 || s.y < -20 || s.x > W + 40 || s.y > H + 40) continue;
+    const w = labelWidth(it.text);
+    const free = (y) => !labelRects.some((r) => s.x - w / 2 < r.x1 + 3 && s.x + w / 2 > r.x0 - 3 && y - LABEL_H / 2 < r.y1 + 3 && y + LABEL_H / 2 > r.y0 - 3);
+    let y0 = s.y - (it.kind === 'area' ? 0 : LABEL_H * 0.8);
+    if (it.segs) { // 線段比標籤短：標籤放到兩端點上面，才不會蓋住端點（常常要從同一點接著量）
+      const p = toScreen(it.a.point);
+      const q = toScreen(it.end);
+      if (Math.abs(p.x - q.x) < w + 20 && Math.abs(p.y - q.y) < LABEL_H * 2.5) y0 = Math.min(p.y, q.y) - LABEL_H / 2 - 12;
+    }
+    let y = y0;
+    for (const k of [0, -1, 1, -2, 2, -3, 3, -4, 4]) if (free(y0 + k * (LABEL_H + 4))) { y = y0 + k * (LABEL_H + 4); break; }
+    if (y !== y0) lines += `<line class="leader" x1="${s.x.toFixed(1)}" y1="${s.y.toFixed(1)}" x2="${s.x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="${it.color}" stroke-width="1.5"/>`;
+    labelRects.push({ id: it.id, x0: s.x - w / 2, x1: s.x + w / 2, y0: y - LABEL_H / 2, y1: y + LABEL_H / 2 });
+    labels += `<div class="label${it.id === selected ? ' sel' : ''}" data-id="${it.id}" style="left:${s.x.toFixed(1)}px;top:${y.toFixed(1)}px;background:${it.color}">${it.text}</div>`;
   }
+  if (lines) html += `<svg class="mlines" width="100%" height="100%">${lines}</svg>`;
+  html += dots + labels;
   if (measure.a) html += dot(measure.a, '');
-  if (measure.b) {
-    html += dot(measure.b, '');
-    const end = measure.end || measure.b.point;
-    const mid = measure.a.point.clone().add(end).multiplyScalar(0.5);
-    const s = toScreen(mid);
-    if (s.z <= 1) html += `<div class="label" style="left:${s.x}px;top:${s.y}px">${fmt(measure.a.point.distanceTo(end) * 1000)}</div>`;
-  }
   if (measure.preview) html += dot(measure.preview, 'preview');
   overlay.innerHTML = html;
 }
@@ -1066,7 +1371,7 @@ controls.addEventListener('change', () => {
       const dir = controls.target.clone().sub(camera.position).normalize();
       const from = controls.target.clone().addScaledVector(dir, 0.05);
       const rc = new THREE.Raycaster(from, dir, 0, bounds.radius * 2);
-      const hit = rc.intersectObjects(getPickables().meshes, false).find((h) => kept(h.point));
+      const hit = rc.intersectObjects(getPickables().meshes, false).find(keptHit);
       const ahead = hit ? d + 0.05 + hit.distance : Math.max(bounds.radius * 0.1, 1);
       controls.target.copy(camera.position).addScaledVector(dir, Math.max(ahead, near * 4));
       lastPivot = 'push';
@@ -1102,6 +1407,9 @@ window.skpv = {
   pick, onTap, toScreen, goScene, setMode, setEdges,
   screenOfSU(mm) { return toScreen(new THREE.Vector3(mm[0] / 1000, mm[2] / 1000, -mm[1] / 1000)); },
   get last() { return window.__skpvLastMeasure; },
+  get lastArea() { return window.__skpvLastArea; },
+  // 測試用：量完的尺寸
+  get items() { return items.map((i) => ({ id: i.id, kind: i.kind, scene: i.scene, text: i.text, axis: i.axis || '', selected: i.id === selected, visible: i.scene === activeScene && (!i.mesh || i.mesh.visible) })); },
   get timing() { return window.__skpvTiming; },
   render() { draw(); drawOverlay(); },
   // 測試用：浮水印的文字，和「有浮水印／沒浮水印」各畫一次相差幾個像素（不會把浮水印關掉）
@@ -1133,6 +1441,7 @@ window.skpv = {
   get mergeInfo() { return window.__skpvMerge || null; },
   // 測試用：目前的剖面（世界座標，法線＋常數）、某一點有沒有被切掉
   sectionInfo() { return section ? { normal: section.normal.toArray().map((v) => +v.toFixed(4)), constant: +section.constant.toFixed(4) } : null; },
+  get caps() { return { ...(window.__skpvCaps || {}), visible: caps.filter((c) => c.obj.visible).length }; },
   keptAt(p) { return kept(new THREE.Vector3(p[0], p[1], p[2])); },
   // 測試用：效能數字（draw call、三角形、GPU 記憶體估計）
   perfInfo() {
@@ -1170,12 +1479,9 @@ window.skpv = {
   // 測試用：直接用 SketchUp 公釐座標放兩個量測點（不經過點螢幕）
   measureSU(a, b) {
     const w = (mm) => new THREE.Vector3(mm[0] / 1000, mm[2] / 1000, -mm[1] / 1000);
+    clearItems();
     setMode('measure');
-    measure.a = { point: w(a), type: 'vertex' };
-    measure.b = { point: w(b), type: 'vertex' };
-    measureKind = 'measure';
-    setMeasureLine(measure.a.point, measure.b.point);
-    showDistance(measure.a, measure.b);
+    addItem({ kind: 'measure', a: { point: w(a), type: 'vertex' }, b: { point: w(b), type: 'vertex' } });
     dirty = true;
     return window.__skpvLastMeasure;
   },
@@ -1191,6 +1497,7 @@ export function init(hooks) { h = { ...h, ...hooks }; }
 export function hasModel() { return !!model; }
 // 換成 PDF：3D 模型的記憶體放掉、浮水印拿掉
 export function unload() {
+  clearItems();
   if (model) { scene.remove(model); disposeTree(model); model = null; }
   setWatermark('');
   dirty = true;
